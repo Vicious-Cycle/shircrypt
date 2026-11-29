@@ -438,3 +438,177 @@ class NativeAuthKey:
         if len(ciphertext) % 16 != 0:
             raise ValueError("Ciphertext length is not a multiple of 16")
         return mtproto2_decrypt_packet(self._key, msg_key, ciphertext, from_client=from_client)
+
+    def seal_wire_message(
+        self,
+        salt: int,
+        session_id: int,
+        msg_id: int,
+        seq_no: int,
+        body: bytes | bytearray | memoryview,
+        from_client: bool = True,
+    ) -> bytes:
+        b = bytes(body)
+        inner = _struct.pack("<qQqIi", int(salt), int(session_id), int(msg_id), int(seq_no), len(b)) + b
+        return self.seal_packet(inner, from_client=from_client)
+
+    def open_wire_message(
+        self,
+        packet: bytes | bytearray | memoryview,
+        from_client: bool = False,
+    ) -> tuple[int, int, int, int, bytes]:
+        plain = self.open_packet(packet, from_client=from_client)
+        if len(plain) < 32:
+            raise ValueError("Decrypted MTProto wire payload too short")
+        salt, session_id, msg_id, seq_no, msg_len = _struct.unpack_from("<qQqIi", plain, 0)
+        if 32 + msg_len > len(plain):
+            raise ValueError("Invalid inner msg_len in MTProto packet")
+        return salt, session_id, msg_id, seq_no, plain[32 : 32 + msg_len]
+
+
+class Ctr256Stream:
+    """Stateful AES-256-CTR stream cipher."""
+
+    def __init__(self, key: bytes | bytearray | memoryview, iv: bytes | bytearray | memoryview) -> None:
+        k = _validate_key(key)
+        v = bytes(iv)
+        if len(v) != 16:
+            raise ValueError(f"AES-256-CTR IV must be 16 bytes, got {len(v)}")
+        if _HAS_CRYPTOGRAPHY:
+            self._enc = Cipher(algorithms.AES(k), modes.CTR(v)).encryptor()
+            self._key = b""
+            self._iv = b""
+            self._offset = 0
+        else:
+            self._enc = None
+            self._key = k
+            self._iv = v
+            self._offset = 0
+
+    def update(self, data: bytes | bytearray | memoryview) -> bytes:
+        buf = bytes(data)
+        if not buf:
+            return b""
+        if self._enc is not None:
+            return self._enc.update(buf)
+        out = ctr256_crypt(buf, self._key, self._iv, offset=self._offset)
+        self._offset += len(buf)
+        return out
+
+
+class TLBinaryWriter:
+    """Binary writer for MTProto Type Language (TL)."""
+
+    def __init__(self, capacity: int = 256) -> None:
+        self._buf = bytearray()
+
+    def write_int(self, val: int) -> None:
+        self._buf.extend(_struct.pack("<i", val))
+
+    def write_uint(self, val: int) -> None:
+        self._buf.extend(_struct.pack("<I", val))
+
+    def write_long(self, val: int) -> None:
+        self._buf.extend(_struct.pack("<q", val))
+
+    def write_double(self, val: float) -> None:
+        self._buf.extend(_struct.pack("<d", val))
+
+    def write_bool(self, val: bool) -> None:
+        self._buf.extend(_struct.pack("<I", 0x997275B5 if val else 0xBC799737))
+
+    def write_raw(self, data: bytes | bytearray | memoryview) -> None:
+        self._buf.extend(data)
+
+    def write_bytes(self, data: bytes | bytearray | memoryview) -> None:
+        b = bytes(data)
+        n = len(b)
+        if n < 254:
+            self._buf.append(n)
+            hdr = 1
+        else:
+            self._buf.append(254)
+            self._buf.extend(n.to_bytes(3, "little"))
+            hdr = 4
+        self._buf.extend(b)
+        pad = (4 - ((hdr + n) % 4)) % 4
+        if pad:
+            self._buf.extend(b"\x00" * pad)
+
+    def write_string(self, text: str) -> None:
+        self.write_bytes(text.encode("utf-8"))
+
+    def to_bytes(self) -> bytes:
+        return bytes(self._buf)
+
+
+class TLBinaryReader:
+    """Binary reader for MTProto Type Language (TL)."""
+
+    def __init__(self, data: bytes | bytearray | memoryview) -> None:
+        self._data = bytes(data)
+        self._pos = 0
+
+    @property
+    def remaining(self) -> int:
+        return max(0, len(self._data) - self._pos)
+
+    def read_raw(self, n: int) -> bytes:
+        if self._pos + n > len(self._data):
+            raise ValueError("Unexpected EOF in TLBinaryReader")
+        out = self._data[self._pos : self._pos + n]
+        self._pos += n
+        return out
+
+    def read_int(self) -> int:
+        val = _struct.unpack_from("<i", self._data, self._pos)[0]
+        self._pos += 4
+        return int(val)
+
+    def read_uint(self) -> int:
+        val = _struct.unpack_from("<I", self._data, self._pos)[0]
+        self._pos += 4
+        return int(val)
+
+    def read_long(self) -> int:
+        val = _struct.unpack_from("<q", self._data, self._pos)[0]
+        self._pos += 8
+        return int(val)
+
+    def read_double(self) -> float:
+        val = _struct.unpack_from("<d", self._data, self._pos)[0]
+        self._pos += 8
+        return float(val)
+
+    def read_bool(self) -> bool:
+        cid = self.read_uint()
+        if cid == 0x997275B5:
+            return True
+        if cid == 0xBC799737:
+            return False
+        raise ValueError(f"Invalid TL Bool constructor: 0x{cid:08x}")
+
+    def read_bytes(self) -> bytes:
+        if self._pos >= len(self._data):
+            raise ValueError("Unexpected EOF reading TL bytes length")
+        first = self._data[self._pos]
+        if first < 254:
+            self._pos += 1
+            n, hdr = first, 1
+        else:
+            if self._pos + 4 > len(self._data):
+                raise ValueError("Unexpected EOF reading extended TL bytes length")
+            n = int.from_bytes(self._data[self._pos + 1 : self._pos + 4], "little")
+            self._pos += 4
+            hdr = 4
+        if self._pos + n > len(self._data):
+            raise ValueError("Unexpected EOF reading TL bytes payload")
+        out = self._data[self._pos : self._pos + n]
+        pad = (4 - ((hdr + n) % 4)) % 4
+        if self._pos + n + pad > len(self._data):
+            raise ValueError("Unexpected EOF reading TL bytes padding")
+        self._pos += n + pad
+        return out
+
+    def read_string(self) -> str:
+        return self.read_bytes().decode("utf-8")

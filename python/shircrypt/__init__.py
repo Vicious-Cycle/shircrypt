@@ -4,7 +4,10 @@ from __future__ import annotations
 
 try:
     from shircrypt._shircrypt import (
+        Ctr256Stream,
         NativeAuthKey,
+        TLBinaryReader,
+        TLBinaryWriter,
         __version__,
         cbc256_decrypt,
         cbc256_encrypt,
@@ -22,7 +25,10 @@ try:
 except ImportError:  # pragma: no cover - fallback when native wheel is not built
     from shircrypt._fallback import (
         _HAS_CRYPTOGRAPHY,
+        Ctr256Stream,
         NativeAuthKey,
+        TLBinaryReader,
+        TLBinaryWriter,
         cbc256_decrypt,
         cbc256_encrypt,
         compute_msg_key,
@@ -40,7 +46,10 @@ except ImportError:  # pragma: no cover - fallback when native wheel is not buil
 
 __all__ = [
     "BACKEND",
+    "Ctr256Stream",
     "NativeAuthKey",
+    "TLBinaryReader",
+    "TLBinaryWriter",
     "__version__",
     "cbc256_decrypt",
     "cbc256_encrypt",

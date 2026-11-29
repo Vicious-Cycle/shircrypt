@@ -528,6 +528,106 @@ impl NativeAuthKey {
             Ok(())
         })
     }
+
+    /// Fused MTProto 2.0 wire framing + padding + KDF + AES-256-IGE in one allocation.
+    #[pyo3(signature = (salt, session_id, msg_id, seq_no, body, from_client = true))]
+    fn seal_wire_message<'py>(
+        &self,
+        py: Python<'py>,
+        salt: i64,
+        session_id: u64,
+        msg_id: i64,
+        seq_no: i32,
+        body: Buf<'py>,
+        from_client: bool,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let body_bytes: &[u8] = &body;
+        let inner_len = 32 + body_bytes.len();
+        let pad_len = (16 - ((inner_len + 12) % 16)) % 16 + 12;
+        let padded_len = inner_len + pad_len;
+
+        PyBytes::new_bound_with(py, 24 + padded_len, |out| {
+            let (header, ct_out) = out.split_at_mut(24);
+            header[..8].copy_from_slice(&self.key_id_bytes);
+            ct_out[0..8].copy_from_slice(&salt.to_le_bytes());
+            ct_out[8..16].copy_from_slice(&session_id.to_le_bytes());
+            ct_out[16..24].copy_from_slice(&msg_id.to_le_bytes());
+            ct_out[24..28].copy_from_slice(&seq_no.to_le_bytes());
+            ct_out[28..32].copy_from_slice(&(body_bytes.len() as u32).to_le_bytes());
+            ct_out[32..inner_len].copy_from_slice(body_bytes);
+            getrandom::getrandom(&mut ct_out[inner_len..])
+                .map_err(|e| PyValueError::new_err(format!("RNG error: {e}")))?;
+
+            let mut run = || {
+                let msg_key = compute_msg_key_core(&self.key, ct_out, from_client);
+                header[8..24].copy_from_slice(&msg_key);
+                let (mut aes_key, mut aes_iv) = mtproto2_kdf_core(&self.key, &msg_key, from_client);
+                ige256_encrypt_in_place(ct_out, &aes_key, &aes_iv);
+                aes_key.zeroize();
+                aes_iv.zeroize();
+            };
+            if padded_len >= GIL_RELEASE_THRESHOLD {
+                py.allow_threads(run);
+            } else {
+                run();
+            }
+            Ok(())
+        })
+    }
+
+    /// Decrypt, verify msg_key, and unpack (salt, session_id, msg_id, seq_no, body).
+    #[pyo3(signature = (packet, from_client = false))]
+    fn open_wire_message<'py>(
+        &self,
+        py: Python<'py>,
+        packet: Buf<'py>,
+        from_client: bool,
+    ) -> PyResult<(i64, u64, i64, i32, Bound<'py, PyBytes>)> {
+        let pkt: &[u8] = &packet;
+        if pkt.len() < 24 + 32 + 16 {
+            return Err(PyValueError::new_err("MTProto wire packet too short"));
+        }
+        if !ct_eq_8(&self.key_id_bytes, &pkt[..8]) {
+            return Err(PyValueError::new_err("auth_key_id mismatch"));
+        }
+        let msg_key = &pkt[8..24];
+        let ciphertext = &pkt[24..];
+        if ciphertext.len() % 16 != 0 {
+            return Err(PyValueError::new_err("Ciphertext length is not a multiple of 16"));
+        }
+
+        let mut plain = vec![0u8; ciphertext.len()];
+        let mut valid = false;
+        let mut run = || {
+            let (mut aes_key, mut aes_iv) = mtproto2_kdf_core(&self.key, msg_key, from_client);
+            ige256_decrypt_core(ciphertext, &aes_key, &aes_iv, &mut plain);
+            aes_key.zeroize();
+            aes_iv.zeroize();
+            let expected = compute_msg_key_core(&self.key, &plain, from_client);
+            valid = ct_eq_16(&expected, msg_key);
+        };
+        if ciphertext.len() >= GIL_RELEASE_THRESHOLD {
+            py.allow_threads(run);
+        } else {
+            run();
+        }
+        if !valid {
+            plain.zeroize();
+            return Err(PyValueError::new_err("MTProto 2.0 msg_key verification failed"));
+        }
+        let salt = i64::from_le_bytes(plain[0..8].try_into().unwrap());
+        let session_id = u64::from_le_bytes(plain[8..16].try_into().unwrap());
+        let msg_id = i64::from_le_bytes(plain[16..24].try_into().unwrap());
+        let seq_no = i32::from_le_bytes(plain[24..28].try_into().unwrap());
+        let msg_len = u32::from_le_bytes(plain[28..32].try_into().unwrap()) as usize;
+        if 32 + msg_len > plain.len() {
+            plain.zeroize();
+            return Err(PyValueError::new_err("Invalid inner msg_len in MTProto packet"));
+        }
+        let body_py = PyBytes::new_bound(py, &plain[32..32 + msg_len]);
+        plain.zeroize();
+        Ok((salt, session_id, msg_id, seq_no, body_py))
+    }
 }
 
 #[pyfunction]
@@ -780,10 +880,259 @@ fn mtproto2_decrypt_packet<'py>(
     })
 }
 
+
+/// Stateful AES-256-CTR stream cipher for Obfuscated2 / FakeTLS transports.
+#[pyclass(module = "shircrypt._shircrypt")]
+struct Ctr256Stream {
+    cipher: Aes256Ctr,
+}
+
+#[pymethods]
+impl Ctr256Stream {
+    #[new]
+    fn new(key: Buf<'_>, iv: Buf<'_>) -> PyResult<Self> {
+        let k: &[u8] = &key;
+        let v: &[u8] = &iv;
+        validate_key(k)?;
+        if v.len() != 16 {
+            return Err(PyValueError::new_err(format!("AES-256-CTR IV must be 16 bytes, got {}", v.len())));
+        }
+        let cipher = Aes256Ctr::new_from_slices(k, v)
+            .map_err(|_| PyValueError::new_err("Invalid CTR key/iv"))?;
+        Ok(Self { cipher })
+    }
+
+    fn update<'py>(&mut self, py: Python<'py>, data: Buf<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let src: &[u8] = &data;
+        PyBytes::new_bound_with(py, src.len(), |out| {
+            out.copy_from_slice(src);
+            self.cipher.apply_keystream(out);
+            Ok(())
+        })
+    }
+}
+
+/// Fast Rust binary writer for MTProto Type Language (TL).
+#[pyclass(module = "shircrypt._shircrypt")]
+struct TLBinaryWriter {
+    buf: Vec<u8>,
+}
+
+#[pymethods]
+impl TLBinaryWriter {
+    #[new]
+    #[pyo3(signature = (capacity = 256))]
+    fn new(capacity: usize) -> Self {
+        Self { buf: Vec::with_capacity(capacity) }
+    }
+
+    fn write_int(&mut self, val: i32) {
+        self.buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_uint(&mut self, val: u32) {
+        self.buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_long(&mut self, val: i64) {
+        self.buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_double(&mut self, val: f64) {
+        self.buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    fn write_bool(&mut self, val: bool) {
+        let cid: u32 = if val { 0x997275B5 } else { 0xBC799737 };
+        self.buf.extend_from_slice(&cid.to_le_bytes());
+    }
+
+    fn write_raw(&mut self, data: Buf<'_>) {
+        self.buf.extend_from_slice(&data);
+    }
+
+    fn write_bytes(&mut self, data: Buf<'_>) -> PyResult<()> {
+        let b: &[u8] = &data;
+        let len = b.len();
+        let header_len = if len < 254 {
+            self.buf.push(len as u8);
+            1
+        } else {
+            self.buf.push(254);
+            self.buf.extend_from_slice(&(len as u32).to_le_bytes()[..3]);
+            4
+        };
+        self.buf.extend_from_slice(b);
+        let pad = (4 - ((header_len + len) % 4)) % 4;
+        self.buf.resize(self.buf.len() + pad, 0);
+        Ok(())
+    }
+
+    fn write_string(&mut self, text: &str) -> PyResult<()> {
+        let b = text.as_bytes();
+        let len = b.len();
+        let header_len = if len < 254 {
+            self.buf.push(len as u8);
+            1
+        } else {
+            self.buf.push(254);
+            self.buf.extend_from_slice(&(len as u32).to_le_bytes()[..3]);
+            4
+        };
+        self.buf.extend_from_slice(b);
+        let pad = (4 - ((header_len + len) % 4)) % 4;
+        self.buf.resize(self.buf.len() + pad, 0);
+        Ok(())
+    }
+
+    fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new_bound(py, &self.buf)
+    }
+}
+
+/// Fast Rust binary reader for MTProto Type Language (TL).
+#[pyclass(module = "shircrypt._shircrypt")]
+struct TLBinaryReader {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+#[pymethods]
+impl TLBinaryReader {
+    #[new]
+    fn new(data: Buf<'_>) -> Self {
+        Self { data: data.to_vec(), pos: 0 }
+    }
+
+    #[getter]
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_raw<'py>(&mut self, py: Python<'py>, n: usize) -> PyResult<Bound<'py, PyBytes>> {
+        if self.pos + n > self.data.len() {
+            return Err(PyValueError::new_err("Unexpected EOF in TLBinaryReader"));
+        }
+        let out = PyBytes::new_bound(py, &self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(out)
+    }
+
+    fn read_int(&mut self) -> PyResult<i32> {
+        if self.pos + 4 > self.data.len() {
+            return Err(PyValueError::new_err("Unexpected EOF reading int"));
+        }
+        let v = i32::from_le_bytes(self.data[self.pos..self.pos + 4].try_into().unwrap());
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn read_uint(&mut self) -> PyResult<u32> {
+        if self.pos + 4 > self.data.len() {
+            return Err(PyValueError::new_err("Unexpected EOF reading uint"));
+        }
+        let v = u32::from_le_bytes(self.data[self.pos..self.pos + 4].try_into().unwrap());
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn read_long(&mut self) -> PyResult<i64> {
+        if self.pos + 8 > self.data.len() {
+            return Err(PyValueError::new_err("Unexpected EOF reading long"));
+        }
+        let v = i64::from_le_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
+        self.pos += 8;
+        Ok(v)
+    }
+
+    fn read_double(&mut self) -> PyResult<f64> {
+        if self.pos + 8 > self.data.len() {
+            return Err(PyValueError::new_err("Unexpected EOF reading double"));
+        }
+        let v = f64::from_le_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
+        self.pos += 8;
+        Ok(v)
+    }
+
+    fn read_bool(&mut self) -> PyResult<bool> {
+        let cid = self.read_uint()?;
+        match cid {
+            0x997275B5 => Ok(true),
+            0xBC799737 => Ok(false),
+            _ => Err(PyValueError::new_err(format!("Invalid TL Bool constructor: 0x{cid:08x}"))),
+        }
+    }
+
+    fn read_bytes<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        if self.pos >= self.data.len() {
+            return Err(PyValueError::new_err("Unexpected EOF reading TL bytes length"));
+        }
+        let first = self.data[self.pos];
+        let (len, hdr_len) = if first < 254 {
+            self.pos += 1;
+            (first as usize, 1usize)
+        } else {
+            if self.pos + 4 > self.data.len() {
+                return Err(PyValueError::new_err("Unexpected EOF reading extended TL bytes length"));
+            }
+            let l = (self.data[self.pos + 1] as usize)
+                | ((self.data[self.pos + 2] as usize) << 8)
+                | ((self.data[self.pos + 3] as usize) << 16);
+            self.pos += 4;
+            (l, 4usize)
+        };
+        if self.pos + len > self.data.len() {
+            return Err(PyValueError::new_err("Unexpected EOF reading TL bytes payload"));
+        }
+        let out = PyBytes::new_bound(py, &self.data[self.pos..self.pos + len]);
+        let pad = (4 - ((hdr_len + len) % 4)) % 4;
+        if self.pos + len + pad > self.data.len() {
+            return Err(PyValueError::new_err("Unexpected EOF reading TL bytes padding"));
+        }
+        self.pos += len + pad;
+        Ok(out)
+    }
+
+    fn read_string(&mut self) -> PyResult<String> {
+        if self.pos >= self.data.len() {
+            return Err(PyValueError::new_err("Unexpected EOF reading TL string length"));
+        }
+        let first = self.data[self.pos];
+        let (len, hdr_len) = if first < 254 {
+            self.pos += 1;
+            (first as usize, 1usize)
+        } else {
+            if self.pos + 4 > self.data.len() {
+                return Err(PyValueError::new_err("Unexpected EOF reading extended TL string length"));
+            }
+            let l = (self.data[self.pos + 1] as usize)
+                | ((self.data[self.pos + 2] as usize) << 8)
+                | ((self.data[self.pos + 3] as usize) << 16);
+            self.pos += 4;
+            (l, 4usize)
+        };
+        if self.pos + len > self.data.len() {
+            return Err(PyValueError::new_err("Unexpected EOF reading TL string payload"));
+        }
+        let s = std::str::from_utf8(&self.data[self.pos..self.pos + len])
+            .map_err(|e| PyValueError::new_err(format!("Invalid UTF-8 in TL string: {e}")))?
+            .to_owned();
+        let pad = (4 - ((hdr_len + len) % 4)) % 4;
+        if self.pos + len + pad > self.data.len() {
+            return Err(PyValueError::new_err("Unexpected EOF reading TL string padding"));
+        }
+        self.pos += len + pad;
+        Ok(s)
+    }
+}
+
 #[pymodule]
 fn _shircrypt(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<NativeAuthKey>()?;
+    m.add_class::<Ctr256Stream>()?;
+    m.add_class::<TLBinaryWriter>()?;
+    m.add_class::<TLBinaryReader>()?;
     m.add_function(wrap_pyfunction!(factorize_pq, m)?)?;
     m.add_function(wrap_pyfunction!(ige256_encrypt, m)?)?;
     m.add_function(wrap_pyfunction!(ige256_decrypt, m)?)?;
