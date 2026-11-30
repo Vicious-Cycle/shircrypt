@@ -47,6 +47,26 @@ class ShircryptV2Tests(unittest.TestCase):
         self.assertEqual(r.read_bytes(), b"X" * 300)
         self.assertEqual(r.remaining, 0)
 
+    def test_wire_message_rejects_huge_msg_len(self) -> None:
+        import struct
+        ak = NativeAuthKey(b"\x33" * 256)
+        bad_inner = struct.pack("<qQqII", 1, 2, 3, 4, 0xFFFFFFFF) + b"ABCD"
+        pkt = ak.seal_packet(bad_inner, from_client=True)
+        with self.assertRaises(ValueError):
+            ak.open_wire_message(pkt, from_client=True)
+
+    def test_factorize_pq_rejects_prime(self) -> None:
+        import shircrypt
+        with self.assertRaises(ValueError):
+            shircrypt.factorize_pq(17)
+        with self.assertRaises(ValueError):
+            shircrypt.factorize_pq(1000000007)
+
+    def test_tl_writer_rejects_over_16mib(self) -> None:
+        w = TLBinaryWriter()
+        with self.assertRaises(ValueError):
+            w.write_bytes(b"\x00" * (1 << 24))
+
 
 if __name__ == "__main__":
     unittest.main()

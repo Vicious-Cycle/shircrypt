@@ -280,6 +280,60 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
+fn mod_pow_u64(mut base: u64, mut exp: u64, m: u64) -> u64 {
+    let mut res: u64 = 1;
+    base %= m;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            res = mul_mod(res, base, m);
+        }
+        base = mul_mod(base, base, m);
+        exp >>= 1;
+    }
+    res
+}
+
+fn is_prime_u64(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    for p in [2u64, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37] {
+        if n == p {
+            return true;
+        }
+        if n % p == 0 {
+            return false;
+        }
+    }
+    let mut d = n - 1;
+    let mut s = 0u32;
+    while d % 2 == 0 {
+        d /= 2;
+        s += 1;
+    }
+    for a in [2u64, 325, 9375, 28178, 450775, 9780504, 1795265022] {
+        if a % n == 0 {
+            continue;
+        }
+        let mut x = mod_pow_u64(a, d, n);
+        if x == 1 || x == n - 1 {
+            continue;
+        }
+        let mut composite = true;
+        for _ in 0..(s - 1) {
+            x = mul_mod(x, x, n);
+            if x == n - 1 {
+                composite = false;
+                break;
+            }
+        }
+        if composite {
+            return false;
+        }
+    }
+    true
+}
+
 fn factorize_pq_core(pq: u64) -> Result<(u64, u64), &'static str> {
     if pq <= 1 {
         return Err("Invalid pq: must be > 1");
@@ -287,6 +341,9 @@ fn factorize_pq_core(pq: u64) -> Result<(u64, u64), &'static str> {
     if pq % 2 == 0 {
         let other = pq / 2;
         return Ok(if 2 <= other { (2, other) } else { (other, 2) });
+    }
+    if is_prime_u64(pq) {
+        return Err("Invalid pq: must be composite");
     }
 
     let mut rng_state: u64 = 0x5348_4952_4441_4C;
@@ -954,6 +1011,11 @@ impl TLBinaryWriter {
     fn write_bytes(&mut self, data: Buf<'_>) -> PyResult<()> {
         let b: &[u8] = &data;
         let len = b.len();
+        if len >= (1 << 24) {
+            return Err(PyValueError::new_err(format!(
+                "TL bytes length {len} exceeds 24-bit maximum (16777215)"
+            )));
+        }
         let header_len = if len < 254 {
             self.buf.push(len as u8);
             1
@@ -971,6 +1033,11 @@ impl TLBinaryWriter {
     fn write_string(&mut self, text: &str) -> PyResult<()> {
         let b = text.as_bytes();
         let len = b.len();
+        if len >= (1 << 24) {
+            return Err(PyValueError::new_err(format!(
+                "TL string length {len} exceeds 24-bit maximum (16777215)"
+            )));
+        }
         let header_len = if len < 254 {
             self.buf.push(len as u8);
             1
@@ -1010,7 +1077,7 @@ impl TLBinaryReader {
     }
 
     fn read_raw<'py>(&mut self, py: Python<'py>, n: usize) -> PyResult<Bound<'py, PyBytes>> {
-        if self.pos + n > self.data.len() {
+        if n > self.data.len() - self.pos {
             return Err(PyValueError::new_err("Unexpected EOF in TLBinaryReader"));
         }
         let out = PyBytes::new_bound(py, &self.data[self.pos..self.pos + n]);

@@ -341,12 +341,42 @@ import random as _random
 import struct as _struct
 
 
+def _is_prime_u64(n: int) -> bool:
+    if n < 2:
+        return False
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n == p:
+            return True
+        if n % p == 0:
+            return False
+    d = n - 1
+    s = 0
+    while d % 2 == 0:
+        d //= 2
+        s += 1
+    for a in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
+        if a % n == 0:
+            continue
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(s - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
 def factorize_pq(pq: int) -> tuple[int, int]:
     if pq <= 1 or pq >= (1 << 64):
         raise ValueError(f"Invalid pq: {pq}")
     if pq % 2 == 0:
         other = pq // 2
         return (2, other) if 2 <= other else (other, 2)
+    if _is_prime_u64(pq):
+        raise ValueError(f"Invalid pq (prime, not composite): {pq}")
 
     rng = _random.Random(0x5348495244414C)
     while True:
@@ -449,7 +479,7 @@ class NativeAuthKey:
         from_client: bool = True,
     ) -> bytes:
         b = bytes(body)
-        inner = _struct.pack("<qQqIi", int(salt), int(session_id), int(msg_id), int(seq_no), len(b)) + b
+        inner = _struct.pack("<qQqII", int(salt), int(session_id), int(msg_id), int(seq_no), len(b)) + b
         return self.seal_packet(inner, from_client=from_client)
 
     def open_wire_message(
@@ -460,7 +490,7 @@ class NativeAuthKey:
         plain = self.open_packet(packet, from_client=from_client)
         if len(plain) < 32:
             raise ValueError("Decrypted MTProto wire payload too short")
-        salt, session_id, msg_id, seq_no, msg_len = _struct.unpack_from("<qQqIi", plain, 0)
+        salt, session_id, msg_id, seq_no, msg_len = _struct.unpack_from("<qQqII", plain, 0)
         if 32 + msg_len > len(plain):
             raise ValueError("Invalid inner msg_len in MTProto packet")
         return salt, session_id, msg_id, seq_no, plain[32 : 32 + msg_len]
@@ -526,10 +556,12 @@ class TLBinaryWriter:
         if n < 254:
             self._buf.append(n)
             hdr = 1
-        else:
+        elif n < (1 << 24):
             self._buf.append(254)
             self._buf.extend(n.to_bytes(3, "little"))
             hdr = 4
+        else:
+            raise ValueError(f"TL bytes length {n} exceeds 24-bit maximum (16777215)")
         self._buf.extend(b)
         pad = (4 - ((hdr + n) % 4)) % 4
         if pad:
