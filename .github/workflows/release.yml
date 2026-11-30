@@ -23,9 +23,6 @@ jobs:
             target: x86_64
             manylinux: auto
           - os: ubuntu-latest
-            target: i686
-            manylinux: auto
-          - os: ubuntu-latest
             target: armv7
             manylinux: auto
           - os: ubuntu-24.04-arm
@@ -60,7 +57,7 @@ jobs:
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist
+          args: --release --features pyo3/generate-import-lib --out dist
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-windows-${{ matrix.target }}
@@ -69,7 +66,6 @@ jobs:
   macos:
     runs-on: macos-latest
     strategy:
-      fail-fast: false
       matrix:
         target: [x86_64, aarch64]
     steps:
@@ -91,13 +87,10 @@ jobs:
         include:
           - rust_target: aarch64-linux-android
             ndk_clang: aarch64-linux-android24-clang
-            ndk_ar: llvm-ar
           - rust_target: armv7-linux-androideabi
             ndk_clang: armv7a-linux-androideabi24-clang
-            ndk_ar: llvm-ar
           - rust_target: x86_64-linux-android
             ndk_clang: x86_64-linux-android24-clang
-            ndk_ar: llvm-ar
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -114,9 +107,13 @@ jobs:
           TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
           TARGET_UPPER=$(echo "${{ matrix.rust_target }}" | tr '[:lower:]-' '[:upper:]_')
           TARGET_LOWER=$(echo "${{ matrix.rust_target }}" | tr '-' '_')
+          STUB_DIR="$RUNNER_TEMP/android-py-stub"
+          mkdir -p "$STUB_DIR"
+          "$TOOLCHAIN/llvm-ar" rcs "$STUB_DIR/libpython3.11.a"
           export "CC_${TARGET_LOWER}=$TOOLCHAIN/${{ matrix.ndk_clang }}"
-          export "AR_${TARGET_LOWER}=$TOOLCHAIN/${{ matrix.ndk_ar }}"
+          export "AR_${TARGET_LOWER}=$TOOLCHAIN/llvm-ar"
           export "CARGO_TARGET_${TARGET_UPPER}_LINKER=$TOOLCHAIN/${{ matrix.ndk_clang }}"
+          export "RUSTFLAGS=-L $STUB_DIR -C link-arg=-Wl,--allow-shlib-undefined"
           maturin build --release --target "${{ matrix.rust_target }}" --out dist
       - uses: actions/upload-artifact@v4
         with:
