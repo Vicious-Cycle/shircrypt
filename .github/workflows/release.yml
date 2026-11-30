@@ -114,6 +114,7 @@ jobs:
           export "AR_${TARGET_LOWER}=$TOOLCHAIN/llvm-ar"
           export "CARGO_TARGET_${TARGET_UPPER}_LINKER=$TOOLCHAIN/${{ matrix.ndk_clang }}"
           export "RUSTFLAGS=-L $STUB_DIR -C link-arg=-Wl,--allow-shlib-undefined"
+          export ANDROID_API_LEVEL=24
           maturin build --release --target "${{ matrix.rust_target }}" --out dist
       - uses: actions/upload-artifact@v4
         with:
