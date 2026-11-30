@@ -41,7 +41,7 @@ except ImportError:  # pragma: no cover - fallback when native wheel is not buil
         mtproto2_kdf,
     )
 
-    __version__ = "1.1.2"
+    __version__ = "1.1.3"
     BACKEND = "cryptography" if _HAS_CRYPTOGRAPHY else "pure-python"
 
 __all__ = [
