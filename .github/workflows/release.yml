@@ -99,8 +99,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install maturin
-        run: python -m pip install --upgrade pip "maturin>=1.7,<2.0"
+      - name: Install maturin, wheel & patchelf
+        run: |
+          sudo apt-get update && sudo apt-get install -y patchelf
+          python -m pip install --upgrade pip "maturin>=1.7,<2.0" wheel
       - name: Build Android/Termux wheel via NDK
         run: |
           NDK_DIR=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n 1)
@@ -116,6 +118,15 @@ jobs:
           export "RUSTFLAGS=-L $STUB_DIR -C link-arg=-Wl,--allow-shlib-undefined"
           export ANDROID_API_LEVEL=24
           maturin build --release --target "${{ matrix.rust_target }}" --out dist
+          for whl in dist/*.whl; do
+            mkdir -p /tmp/whl_unpack
+            python -m wheel unpack "$whl" -d /tmp/whl_unpack
+            SO_FILE=$(find /tmp/whl_unpack -name "*.so" | head -n 1)
+            patchelf --add-needed libpython3.14.so "$SO_FILE"
+            PKG_DIR=$(find /tmp/whl_unpack -mindepth 1 -maxdepth 1 -type d | head -n 1)
+            python -m wheel pack "$PKG_DIR" -d dist
+            rm -rf /tmp/whl_unpack
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-android-${{ matrix.rust_target }}
