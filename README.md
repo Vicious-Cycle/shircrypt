@@ -9,8 +9,8 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![Rust](https://img.shields.io/badge/rust-1.78+-000000.svg?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![PyPI](https://img.shields.io/pypi/v/shircrypt.svg?color=007ec6)](https://pypi.org/project/shircrypt/)
-[![CI](https://github.com/Vicious-Cycle/shircrypt/actions/workflows/ci.yml/badge.svg)](https://github.com/Vicious-Cycle/shirdal/actions/workflows/ci.yml)
-[![License: LGPL v3](https://img.shields.io/badge/License-LGPL_v3-blue.svg)](LICENSE)
+[![CI](https://github.com/Vicious-Cycle/shircrypt/actions/workflows/ci.yml/badge.svg)](https://github.com/Vicious-Cycle/shircrypt/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 </div>
 
@@ -121,6 +121,7 @@ aes_key, aes_iv = shircrypt.mtproto2_kdf(auth_key, msg_key, from_client=True)
 - [Architecture & Performance Design](docs/architecture.md)
 - [API Reference](docs/api.md)
 - [مستندات کامل فارسی](docs/fa/README.md)
+- [AI Context (`llms.txt`)](llms.txt) & [Agent Rules (`AGENTS.md`)](AGENTS.md)
 
 ## Running Tests & Benchmarks
 
@@ -135,4 +136,4 @@ pip install shircrypt TgCrypto && python3 benches/compare_tgcrypto.py
 - Security vulnerabilities: [SECURITY.md](SECURITY.md)
 - Contributing guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Changelog: [CHANGELOG.md](CHANGELOG.md)
-- License: [LGPL-3.0-or-later](LICENSE)
+- License: [MIT](LICENSE)

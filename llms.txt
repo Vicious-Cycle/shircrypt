@@ -1,0 +1,21 @@
+# shircrypt v1.1.3
+
+> Modern, memory-safe, `abi3-py311` Rust cryptographic extension for Telegram MTProto 2.0 (AES-256-IGE, CTR, CBC, KDF, NativeAuthKey, TL binary codec), with automatic `cryptography` / pure-Python fallback.
+
+## Documentation & Stubs
+- [API Reference](https://github.com/Vicious-Cycle/shircrypt/blob/main/docs/api.md): Full public API documentation.
+- [Architecture & Performance](https://github.com/Vicious-Cycle/shircrypt/blob/main/docs/architecture.md): Rust PyO3 core, GIL release (`>= 4096` bytes), `zeroize` wiping, and fallback design.
+- [Type Stubs (`__init__.pyi`)](https://github.com/Vicious-Cycle/shircrypt/blob/main/python/shircrypt/__init__.pyi): Exact signatures for all exported functions and classes.
+
+## Key Facts
+- Install: `pip install shircrypt` (or `pip install "shircrypt[fallback]"`)
+- Import: `import shircrypt`
+- Drop-in primitives: `ige256_encrypt`, `ige256_decrypt`, `ctr256_crypt`, `cbc256_encrypt`, `cbc256_decrypt`, `Ctr256Stream`
+- MTProto 2.0 helpers: `NativeAuthKey`, `compute_msg_key`, `mtproto2_kdf`, `mtproto2_encrypt_packet`, `mtproto2_decrypt_packet`, `factorize_pq`
+- TL codec: `TLBinaryWriter`, `TLBinaryReader`
+- Active backend check: `shircrypt.BACKEND` (`"rust" | "cryptography" | "pure-python"`)
+
+## Optional
+- [GitHub Repository](https://github.com/Vicious-Cycle/shircrypt)
+- [PyPI Package](https://pypi.org/project/shircrypt/)
+- [Shirdal Framework](https://github.com/Vicious-Cycle/shirdal)
