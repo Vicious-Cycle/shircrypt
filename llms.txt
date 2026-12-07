@@ -1,4 +1,4 @@
-# shircrypt v1.1.3
+# shircrypt v1.1.4
 
 > Modern, memory-safe, `abi3-py311` Rust cryptographic extension for Telegram MTProto 2.0 (AES-256-IGE, CTR, CBC, KDF, NativeAuthKey, TL binary codec), with automatic `cryptography` / pure-Python fallback.
 
